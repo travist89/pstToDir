@@ -4,27 +4,41 @@ import win32com.client
 import time
 
 def sanitize_filename(filename):
-    """Removes invalid characters from a string so it can be a filename."""
     if not filename:
         return ""
-    # Remove invalid characters
     sanitized = re.sub(r'[\\/:*?"<>|]', '', filename)
-    # --- FIX: Also remove leading/trailing whitespace ---
     return sanitized.strip()
 
-def process_folder(folder, output_dir, temp_folder):
-    """Recursively processes folders and the emails within them."""
-    
+def process_folder(folder, output_dir, temp_folder, create_email_directories=True, strip_attachments_from_msg=True):
+    parent_name = ""
+    try:
+        parent_name = folder.Parent.Name
+    except Exception:
+        pass 
+
+    folders_to_skip = {
+        "Recoverable Items",
+        "DiscoveryHolds",
+        "Top of Information Store",
+        parent_name 
+    }
+
+    if folder.Name in folders_to_skip:
+        print(f"Skipping system folder: {folder.Name}")
+        return
+
     current_folder_path = os.path.join(output_dir, sanitize_filename(folder.Name))
     os.makedirs(current_folder_path, exist_ok=True)
     print(f"Processing folder: {folder.Name}")
 
+    email_counter = 1
+
     if folder.Items.Count > 0:
         for i in range(folder.Items.Count, 0, -1):
             try:
-                item = folder.Items[i]
+                item = folder.Items.Item(i)
             except Exception as e_access:
-                print(f"  - ⚠️  Could not access item at index {i}. Skipping. Error: {e_access}")
+                print(f"  - ⚠️  Could not access item at index {i} in folder '{folder.Name}'. Skipping. Error: {e_access}")
                 continue
 
             if item.Class == 43: # 43 corresponds to olMailItem
@@ -33,26 +47,35 @@ def process_folder(folder, output_dir, temp_folder):
                     if not subject:
                         subject = "no_subject"
                     
-                    # --- New File Structure Logic ---
-                    # 1. Create a unique directory for each email
-                    base_email_dir_name = subject[:100] # Truncate for safety
-                    email_dir_path = os.path.join(current_folder_path, base_email_dir_name)
-                    
-                    counter = 1
-                    while os.path.exists(email_dir_path):
-                        email_dir_name = f"{base_email_dir_name} ({counter})"
-                        email_dir_path = os.path.join(current_folder_path, email_dir_name)
-                        counter += 1
-                    
-                    os.makedirs(email_dir_path)
+                    if create_email_directories:
+                        # --- New File Structure Logic ---
+                        base_email_dir_name = subject[:100] # Truncate for safety
+                        email_dir_path = os.path.join(current_folder_path, base_email_dir_name)
+                        
+                        counter = 1
+                        while os.path.exists(email_dir_path):
+                            email_dir_name = f"{base_email_dir_name} ({counter})"
+                            email_dir_path = os.path.join(current_folder_path, email_dir_name)
+                            counter += 1
+                        
+                        os.makedirs(email_dir_path)
 
-                    # 2. Define path for the .msg file inside its new directory
-                    msg_filename = f"{os.path.basename(email_dir_path)}.msg"
-                    msg_filepath = os.path.join(email_dir_path, msg_filename)
-
-                    # 3. Save attachments (if any) from the original item
-                    if item.Attachments.Count > 0:
+                        msg_filename = f"{os.path.basename(email_dir_path)}.msg"
+                        msg_filepath = os.path.join(email_dir_path, msg_filename)
                         attachments_dir = os.path.join(email_dir_path, "attachments")
+                    else:
+                        msg_filename = f"{subject[:50]}_{email_counter}.msg"
+                        msg_filepath = os.path.join(current_folder_path, msg_filename)
+                        
+                        while os.path.exists(msg_filepath):
+                            email_counter += 1
+                            msg_filename = f"{subject[:50]}_{email_counter}.msg"
+                            msg_filepath = os.path.join(current_folder_path, msg_filename)
+                            
+                        attachment_folder_name = f"{subject[:50]}_{email_counter}_attachments"
+                        attachments_dir = os.path.join(current_folder_path, attachment_folder_name)
+
+                    if item.Attachments.Count > 0:
                         os.makedirs(attachments_dir, exist_ok=True)
 
                         for attachment in item.Attachments:
@@ -64,15 +87,15 @@ def process_folder(folder, output_dir, temp_folder):
                             except Exception as e_att:
                                 print(f"    - ❌ Failed to save attachment '{attachment.FileName}': {e_att}")
 
-                    # 4. Copy the item to a trusted folder
                     if temp_folder:
                         moved_copy = item.Copy().Move(temp_folder)
 
-                        # --- New: Remove attachments from the copy ---
-                        if moved_copy.Attachments.Count > 0:
-                            # Iterate backwards when removing from a collection
-                            for j in range(moved_copy.Attachments.Count, 0, -1):
-                                moved_copy.Attachments.Item(j).Delete()
+                        if strip_attachments_from_msg:
+                            # --- New: Remove attachments from the copy ---
+                            if moved_copy.Attachments.Count > 0:
+                                # Iterate backwards when removing from a collection
+                                for j in range(moved_copy.Attachments.Count, 0, -1):
+                                    moved_copy.Attachments.Item(j).Delete()
 
                         # Save the attachment-free .msg file and clean up
                         moved_copy.SaveAs(msg_filepath, 3) 
@@ -80,9 +103,13 @@ def process_folder(folder, output_dir, temp_folder):
                         print(f"  - Saved email: {msg_filename}")
                     
                     else: # Fallback if temp folder creation failed
-                        print("  - ⚠️  Skipping attachment removal due to missing temp folder.")
+                        if strip_attachments_from_msg:
+                            print("  - ⚠️  Skipping attachment removal due to missing temp folder.")
                         item.SaveAs(msg_filepath, 3)
                         print(f"  - Saved email (with attachments): {msg_filename}")
+
+                    if not create_email_directories:
+                        email_counter += 1
 
                     time.sleep(0.05)
 
@@ -95,10 +122,22 @@ def process_folder(folder, output_dir, temp_folder):
                     print(f"  - ❌ Failed to process an email ('{subject_for_error}'): {e_item}")
 
     for subfolder in folder.Folders:
-        process_folder(subfolder, output_dir, temp_folder)
+        process_folder(subfolder, output_dir, temp_folder, create_email_directories, strip_attachments_from_msg)
 
 
-def export_pst_to_files(pst_path, output_dir, profile_name=None):
+def find_folder_by_name(start_folder, target_name):
+    """Recursively searches for a folder with a specific name (case-insensitive)."""
+    if start_folder.Name.lower() == target_name.lower():
+        return start_folder
+    
+    for subfolder in start_folder.Folders:
+        found_folder = find_folder_by_name(subfolder, target_name)
+        if found_folder:
+            return found_folder
+            
+    return None
+
+def export_pst_to_files(pst_path, output_dir, profile_name=None, target_folder_name=None, create_email_directories=True, strip_attachments_from_msg=True):
     """
     Main function to open the PST in Outlook and start the export process.
     """
@@ -165,7 +204,17 @@ def export_pst_to_files(pst_path, output_dir, profile_name=None):
         root_folder = pst_store.GetRootFolder()
         print(f"PST file '{new_store_name}' opened successfully in Outlook. Starting extraction...")
         
-        process_folder(root_folder, output_dir_abs, temp_folder)
+        if target_folder_name:
+            print(f"Searching for the '{target_folder_name}' folder...")
+            target_folder = find_folder_by_name(root_folder, target_folder_name)
+
+            if target_folder:
+                print(f"Found '{target_folder_name}' folder. Starting processing from this folder...")
+                process_folder(target_folder, output_dir_abs, temp_folder, create_email_directories, strip_attachments_from_msg)
+            else:
+                print(f"❌ WARNING: Could not find a folder named '{target_folder_name}' in the PST file. No emails were exported.")
+        else:
+            process_folder(root_folder, output_dir_abs, temp_folder, create_email_directories, strip_attachments_from_msg)
 
     except Exception as e:
         print(f"❌ An error occurred: {e}")
@@ -203,10 +252,23 @@ if __name__ == "__main__":
     pst_file_path = "example.pst"
     output_directory = "extracted_emails"
     
+    # --- Configuration Options ---
+    # Set to a specific folder name (e.g., "Applicable") to only export that folder, or None for the entire PST
+    target_folder = None 
+    
+    # Set to True to create a folder for each email, False to group them all in the Outlook folder's directory
+    create_email_directories = True 
+    
+    # Set to True to save space by stripping attachments from the .msg file, False to keep them embedded
+    strip_attachments = True 
+    # -----------------------------
+
     if not os.path.exists(pst_file_path):
         print(f"❌ ERROR: PST file not found at '{pst_file_path}'. Please update the path in the script.")
     else:
-        export_pst_to_files(pst_file_path, output_directory, outlook_profile_name)
+        export_pst_to_files(
+            pst_file_path, output_directory, outlook_profile_name,
+            target_folder_name=target_folder, create_email_directories=create_email_directories, 
+            strip_attachments_from_msg=strip_attachments
+        )
         print("\nExtraction complete.")
-
-
