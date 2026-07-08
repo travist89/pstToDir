@@ -7,7 +7,8 @@ def sanitize_filename(filename):
     if not filename:
         return ""
     sanitized = re.sub(r'[\\/:*?"<>|]', '', filename)
-    return sanitized.strip()
+    # The fix: explicitly strip periods and spaces from the ends of the string
+    return sanitized.strip(' .')
 
 def process_folder(folder, output_dir, temp_folder, create_email_directories=True, strip_attachments_from_msg=True):
     parent_name = ""
@@ -49,7 +50,7 @@ def process_folder(folder, output_dir, temp_folder, create_email_directories=Tru
                     
                     if create_email_directories:
                         # --- New File Structure Logic ---
-                        base_email_dir_name = subject[:100] # Truncate for safety
+                        base_email_dir_name = subject[:50].strip(' .') # Truncate and strip!
                         email_dir_path = os.path.join(current_folder_path, base_email_dir_name)
                         
                         counter = 1
@@ -80,27 +81,50 @@ def process_folder(folder, output_dir, temp_folder, create_email_directories=Tru
 
                         for attachment in item.Attachments:
                             try:
-                                att_filename = sanitize_filename(attachment.FileName)
+                                raw_filename = getattr(attachment, 'FileName', '')
+                                # Handle edge cases where an embedded object has no filename
+                                if not raw_filename:
+                                    raw_filename = "untitled_attachment"
+
+                                att_filename = sanitize_filename(raw_filename)
                                 att_filepath = os.path.join(attachments_dir, att_filename)
+
+                                # --- Prevent attachment overwrites ---
+                                base_name, ext = os.path.splitext(att_filename)
+                                att_counter = 1
+                                while os.path.exists(att_filepath):
+                                    att_filename = f"{base_name} ({att_counter}){ext}"
+                                    att_filepath = os.path.join(attachments_dir, att_filename)
+                                    att_counter += 1
+                                # ------------------------------------------
+
                                 attachment.SaveAsFile(att_filepath)
                                 print(f"    - Extracted attachment: {att_filename}")
                             except Exception as e_att:
-                                print(f"    - ❌ Failed to save attachment '{attachment.FileName}': {e_att}")
+                                fail_name = getattr(attachment, 'FileName', 'Unknown')
+                                print(f"    - ❌ Failed to save attachment '{fail_name}': {e_att}")
 
                     if temp_folder:
-                        moved_copy = item.Copy().Move(temp_folder)
+                        try:
+                            moved_copy = item.Copy().Move(temp_folder)
 
-                        if strip_attachments_from_msg:
-                            # --- New: Remove attachments from the copy ---
-                            if moved_copy.Attachments.Count > 0:
-                                # Iterate backwards when removing from a collection
-                                for j in range(moved_copy.Attachments.Count, 0, -1):
-                                    moved_copy.Attachments.Item(j).Delete()
+                            if strip_attachments_from_msg:
+                                if moved_copy.Attachments.Count > 0:
+                                    for j in range(moved_copy.Attachments.Count, 0, -1):
+                                        try:
+                                            moved_copy.Attachments.Item(j).Delete()
+                                        except Exception:
+                                            pass # Ignore stubborn embedded images/signatures
 
-                        # Save the attachment-free .msg file and clean up
-                        moved_copy.SaveAs(msg_filepath, 3) 
-                        moved_copy.Delete()
-                        print(f"  - Saved email: {msg_filename}")
+                            moved_copy.SaveAs(msg_filepath, 3) 
+                            moved_copy.Delete()
+                            print(f"  - Saved email: {msg_filename}")
+                            
+                        except Exception as e_copy:
+                            # Fallback: If copy/strip/save fails, just save the original item
+                            print(f"    - ⚠️ Modification failed, saving original with attachments...")
+                            item.SaveAs(msg_filepath, 3)
+                            print(f"  - Saved email (fallback): {msg_filename}")
                     
                     else: # Fallback if temp folder creation failed
                         if strip_attachments_from_msg:
@@ -248,7 +272,7 @@ def export_pst_to_files(pst_path, output_dir, profile_name=None, target_folder_n
 
 
 if __name__ == "__main__":
-    outlook_profile_name = "asdf123"
+    outlook_profile_name = None
     pst_file_path = "example.pst"
     output_directory = "extracted_emails"
     
